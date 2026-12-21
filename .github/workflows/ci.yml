@@ -1,0 +1,74 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20.x, 22.x]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run lint
+        name: lint (eslint + prettier)
+      - run: npm test
+      - run: node scripts/preflight.js
+        name: preflight (ASCII-only public content scan)
+      - name: dogfood (leak exits 1, review exits 2, clean exits 0)
+        run: |
+          node dist/cli.js check examples/leak.spec.json || test $? -eq 1
+          node dist/cli.js check examples/review.spec.json || test $? -eq 2
+          node dist/cli.js check examples/clean.spec.json
+          node dist/cli.js check examples/leak.spec.json --sarif /tmp/notifygate.sarif --fail-on never
+          node -e "JSON.parse(require('fs').readFileSync('/tmp/notifygate.sarif','utf8'))"
+          node dist/cli.js explain public-owner-per-user
+          node dist/cli.js playbook examples/leak.spec.json
+          node dist/cli.js diff examples/clean.spec.json --baseline examples/clean.spec.json
+      - name: probe smoke (local leak server must fail, fixed must pass)
+        run: |
+          export NG_OWNER_TOKEN=demo-owner-token
+          export NG_OTHER_TOKEN=demo-other-token
+          node examples/probe-server.mjs leak 8791 &
+          leak_pid=$!
+          node examples/probe-server.mjs fixed 8792 &
+          fixed_pid=$!
+          sleep 1
+          node dist/cli.js probe --url http://127.0.0.1:8791/events --topic chat-updates --owner-token-env NG_OWNER_TOKEN --other-token-env NG_OTHER_TOKEN --wait 2 || test $? -eq 1
+          node dist/cli.js probe --url http://127.0.0.1:8792/events --topic chat-updates --owner-token-env NG_OWNER_TOKEN --other-token-env NG_OTHER_TOKEN --wait 2
+          kill $leak_pid $fixed_pid
+      - name: composite action smoke test (clean example)
+        id: notifygate-clean-smoke
+        uses: ./
+        with:
+          spec: examples/clean.spec.json
+      - name: assert clean composite verdict output
+        if: steps.notifygate-clean-smoke.outputs.verdict != 'CLEAR'
+        run: |
+          echo "::error::expected CLEAR verdict output, got ${{ steps.notifygate-clean-smoke.outputs.verdict }}"
+          exit 1
+      - name: composite action smoke test (leak example must fail)
+        id: notifygate-leak-smoke
+        continue-on-error: true
+        uses: ./
+        with:
+          spec: examples/leak.spec.json
+      - name: assert leak composite smoke failed the gate
+        if: steps.notifygate-leak-smoke.outcome != 'failure'
+        run: |
+          echo "::error::notifygate composite action did not fail on examples/leak.spec.json (outcome: ${{ steps.notifygate-leak-smoke.outcome }})"
+          exit 1
+      - name: secret scan (grep-based, high-confidence patterns only)
+        run: |
+          ! grep -rE -i --exclude-dir=node_modules --exclude-dir=.git --exclude=ci.yml -e 'ghp_[A-Za-z0-9]{20,}' -e 'github_pat_[A-Za-z0-9_]{20,}' -e 'AKIA[0-9A-Z]{16}' -e 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY' .

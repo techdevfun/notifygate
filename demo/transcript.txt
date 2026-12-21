@@ -1,0 +1,67 @@
+# notifygate 0.1.0 - who else receives your notifications?
+# synthetic fixtures (examples/): fake tokens, local demo servers
+
+$ node dist/cli.js check examples/leak.spec.json
+notifygate check: examples/leak.spec.json (1 topic(s))
+[LEAK] public-owner-per-user (chat-updates)
+  topic "chat-updates" is per-user but its owner is "public"; the user id in the path routes events, it does not authorize subscribers
+  fix: set the owner to the data-owning account and authorize subscribers against it
+[LEAK] content-field-in-path (chat-updates)
+  topic "chat-updates" routes on content field(s) title in path "users/{userId}/chats/{chatTitle}"; every subscriber learns that summary
+  fix: route on opaque ids only and keep content in an authorized payload
+[LEAK] content-field-in-payload-no-auth (chat-updates)
+  topic "chat-updates" sends content field(s) title in the payload while subscribing needs no auth
+  fix: require auth to subscribe, authorize per topic, or strip content fields
+[LEAK] cross-account-subscribe-no-grant (chat-updates)
+  topic "chat-updates" lets "other-account" subscribe with no share grant; authentication is not authorization
+  fix: authorize the subscribing account against the topic owner or record a share grant
+[LEAK] signed-out-subscribe-private (chat-updates)
+  topic "chat-updates" is per-user but "signed-out" can subscribe; a client with no token receives these events
+  fix: reject unauthenticated subscriptions to private and per-user topics
+[REVIEW] stable-pseudonymous-id (chat-updates)
+  topic "chat-updates" exposes a stable pseudonymous id (stableid); observers can link events over time
+  fix: rotate ids per session or per topic, or allowlist with owner and expiry
+[REVIEW] missing-owner-proof (chat-updates)
+  topic "chat-updates" has no proof.ownerReceives; silence for attackers also matches a dead feed
+  fix: probe the endpoint and record proof that only the owner receives events
+[REVIEW] default-allow-new-topics ((spec))
+  new topics are allowed by default; the next feature inherits public access until someone locks it down
+  fix: default new topics to deny and make public visibility explicit
+verdict: LEAK
+limits: check is only as good as the spec. Probe the live endpoint to prove the owner still receives events and nobody else does.
+exit: 1
+
+# probe the local leak server: every subscriber gets the event
+$ node dist/cli.js probe --url http://127.0.0.1:8791/events --topic chat-updates --owner-token-env NG_OWNER_TOKEN --other-token-env NG_OTHER_TOKEN --wait 2
+warning: only probe systems you own or are authorized to test. notifygate subscribes read-only to one topic; it never publishes.
+notifygate probe: topic "chat-updates", 2s window, 3 clients
+  owner: HTTP 200, 1 event(s)
+  other: HTTP 200, 1 event(s)
+  signed-out: HTTP 200, 1 event(s)
+[LEAK] probe-non-owner-received (chat-updates)
+  other client received 1 event(s) on topic "chat-updates" (HTTP 200); subscribers who do not own this topic can read its events
+  fix: authorize the subscribing account against the topic owner at the subscribe endpoint, then probe again
+[LEAK] probe-non-owner-received (chat-updates)
+  signed-out client received 1 event(s) on topic "chat-updates" (HTTP 200); subscribers who do not own this topic can read its events
+  fix: authorize the subscribing account against the topic owner at the subscribe endpoint, then probe again
+verdict: LEAK
+exit: 1
+
+# probe the fixed server: only the owner token gets the event
+$ node dist/cli.js probe --url http://127.0.0.1:8792/events --topic chat-updates --owner-token-env NG_OWNER_TOKEN --other-token-env NG_OTHER_TOKEN --wait 2
+warning: only probe systems you own or are authorized to test. notifygate subscribes read-only to one topic; it never publishes.
+notifygate probe: topic "chat-updates", 2s window, 3 clients
+  owner: HTTP 200, 1 event(s)
+  other: HTTP 200, 0 event(s)
+  signed-out: HTTP 200, 0 event(s)
+only the owner client received events
+verdict: CLEAR
+exit: 0
+
+$ node dist/cli.js check examples/clean.spec.json
+notifygate check: examples/clean.spec.json (2 topic(s))
+no findings: every topic matches its declared access
+verdict: CLEAR
+limits: check is only as good as the spec. Probe the live endpoint to prove the owner still receives events and nobody else does.
+exit: 0
+

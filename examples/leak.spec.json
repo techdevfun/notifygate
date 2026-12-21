@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "defaultTopicAccess": "allow",
+  "topics": [
+    {
+      "name": "chat-updates",
+      "path": "users/{userId}/chats/{chatTitle}",
+      "owner": "public",
+      "visibility": "per-user",
+      "subscribers": ["owner", "other-account", "signed-out"],
+      "payloadFields": ["conversationId", "title", "stableId"],
+      "authRequired": false,
+      "proof": { "ownerReceives": false }
+    }
+  ],
+  "policy": { "allow": [] }
+}

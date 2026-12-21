@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "defaultTopicAccess": "deny",
+  "topics": [
+    {
+      "name": "team-alerts",
+      "path": "teams/{teamId}/alerts/{subject}",
+      "owner": "account",
+      "visibility": "public",
+      "subscribers": ["owner"],
+      "payloadFields": ["alertId", "deviceId"],
+      "authRequired": true,
+      "proof": { "ownerReceives": true }
+    }
+  ],
+  "policy": { "allow": [] }
+}

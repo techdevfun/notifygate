@@ -1,0 +1,66 @@
+name: notifygate
+description: >-
+  Gate CI on notification-topic leaks: public owners on per-user
+  topics, content fields in routing paths or unauthenticated
+  payloads, signed-out and cross-account subscribers, missing
+  owner-receives proof. Offline spec check, no credentials.
+author: TECHDEV
+inputs:
+  spec:
+    description: Path to the notifygate spec JSON in your repository
+    required: false
+    default: "notifygate.spec.json"
+  fail-on:
+    description: "Gate threshold: leak, review or never"
+    required: false
+    default: "review"
+  sarif:
+    description: Optional path to write a SARIF report for code scanning
+    required: false
+    default: ""
+outputs:
+  verdict:
+    description: "LEAK, REVIEW or CLEAR"
+    value: ${{ steps.notifygate-gate.outputs.verdict }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 20
+    - name: Build notifygate from source
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        npm ci --ignore-scripts
+        npm run build
+    - name: Run notifygate gate
+      id: notifygate-gate
+      shell: bash
+      env:
+        NG_SPEC: ${{ inputs.spec }}
+        NG_FAIL_ON: ${{ inputs.fail-on }}
+        NG_SARIF: ${{ inputs.sarif }}
+      run: |
+        set -eu
+        cli="${{ github.action_path }}/dist/cli.js"
+        summary="$(mktemp)"
+        report="$(mktemp)"
+        args=(check "$NG_SPEC" --fail-on "$NG_FAIL_ON" --summary "$summary" --json)
+        if [ -n "$NG_SARIF" ]; then
+          args+=(--sarif "$NG_SARIF")
+        fi
+        set +e
+        node "$cli" "${args[@]}" > "$report"
+        code=$?
+        set -e
+        cat "$report"
+        verdict="$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).verdict)" "$report")"
+        echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -s "$summary" ]; then
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$code"
+branding:
+  icon: bell
+  color: red

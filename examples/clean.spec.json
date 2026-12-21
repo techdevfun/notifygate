@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "defaultTopicAccess": "deny",
+  "topics": [
+    {
+      "name": "chat-updates",
+      "path": "users/{userId}/chats/{conversationId}",
+      "owner": "account",
+      "visibility": "per-user",
+      "subscribers": ["owner"],
+      "payloadFields": ["conversationId", "kind", "updatedAt"],
+      "authRequired": true,
+      "proof": { "ownerReceives": true }
+    },
+    {
+      "name": "stock-prices",
+      "path": "markets/{symbol}/ticks",
+      "owner": "public",
+      "visibility": "public",
+      "subscribers": ["signed-out", "owner"],
+      "payloadFields": ["symbol", "price", "timestamp"],
+      "authRequired": false,
+      "proof": { "ownerReceives": true }
+    }
+  ],
+  "policy": { "allow": [] }
+}
