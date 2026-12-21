@@ -72,17 +72,18 @@ function asStringList(value: unknown): string[] {
   return value.filter((v): v is string => typeof v === "string");
 }
 
-function parseSubscriber(value: unknown): Subscriber | null {
+function parseSubscriber(value: unknown): Subscriber {
+  // Keep even empty or malformed entries as an empty kind: dropping
+  // them would silently clear a subscriber nobody declared, while
+  // the rules flag an unknown kind on private topics as REVIEW.
   if (typeof value === "string") return { kind: value, grant: false };
   if (isRecord(value)) {
-    const kind = asString(value.kind ?? value.type ?? value.who);
-    if (!kind) return null;
     return {
-      kind,
+      kind: asString(value.kind ?? value.type ?? value.who),
       grant: value.grant === true || value.shareGrant === true,
     };
   }
-  return null;
+  return { kind: "", grant: false };
 }
 
 function parseTopic(value: unknown, index: number): Topic {
@@ -90,17 +91,31 @@ function parseTopic(value: unknown, index: number): Topic {
     throw new Error(`topics[${index}] must be an object`);
   }
   const name = asString(value.name, `topic-${index + 1}`);
-  const rawVisibility = asString(value.visibility, "private").toLowerCase();
-  const visibility: Visibility =
-    rawVisibility === "public" || rawVisibility === "per-user"
-      ? rawVisibility
-      : "private";
+  // A missing visibility defaults to private, but a present one must
+  // be exact: a typo like "peruser" is a spec error, not a silent
+  // downgrade that can turn a per-user topic CLEAR.
+  let visibility: Visibility = "private";
+  if (value.visibility !== undefined) {
+    const rawVisibility =
+      typeof value.visibility === "string"
+        ? value.visibility.trim().toLowerCase()
+        : "";
+    if (
+      rawVisibility !== "public" &&
+      rawVisibility !== "private" &&
+      rawVisibility !== "per-user"
+    ) {
+      throw new Error(
+        `topics[${index}].visibility must be one of public, private, per-user (got ${JSON.stringify(value.visibility)})`,
+      );
+    }
+    visibility = rawVisibility;
+  }
   const proof = isRecord(value.proof) ? value.proof : {};
   const subscribers: Subscriber[] = [];
   if (Array.isArray(value.subscribers)) {
     for (const entry of value.subscribers) {
-      const parsed = parseSubscriber(entry);
-      if (parsed) subscribers.push(parsed);
+      subscribers.push(parseSubscriber(entry));
     }
   }
   return {
@@ -143,6 +158,11 @@ export function parseSpec(text: string): Spec {
   if (!isRecord(raw)) throw new Error("spec must be a JSON object");
   if (!Array.isArray(raw.topics)) {
     throw new Error("spec.topics must be an array");
+  }
+  if (raw.topics.length === 0) {
+    throw new Error(
+      "spec.topics is empty; declare at least one topic, an empty spec proves nothing",
+    );
   }
   const policy = isRecord(raw.policy) ? raw.policy : {};
   const defaultTopicAccess = asString(

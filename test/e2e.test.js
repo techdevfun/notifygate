@@ -150,3 +150,48 @@ test("missing spec file and unknown command exit 2", () => {
   assert.equal(run(["frobnicate"]).status, 2);
   assert.equal(run(["--version"]).stdout.trim(), "0.1.0");
 });
+
+test("local probe snippets set both demo tokens in both READMEs", () => {
+  const root = new URL("../", import.meta.url).pathname;
+  for (const file of ["README.md", "examples/README.md"]) {
+    const text = readFileSync(join(root, file), "utf8");
+    assert.ok(
+      text.includes("NG_OWNER_TOKEN=demo-owner-token"),
+      `${file} sets NG_OWNER_TOKEN`,
+    );
+    assert.ok(
+      text.includes("NG_OTHER_TOKEN=demo-other-token"),
+      `${file} sets NG_OTHER_TOKEN`,
+    );
+  }
+});
+
+test("empty topics and visibility typo exit 2 with a clear error", () => {
+  const dir = mkdtempSync(join(tmpdir(), "notifygate-"));
+  const emptyPath = join(dir, "empty.spec.json");
+  writeFileSync(emptyPath, JSON.stringify({ topics: [] }));
+  const empty = run(["check", emptyPath]);
+  assert.equal(empty.status, 2);
+  assert.match(empty.stderr, /at least one topic/);
+  const typoPath = join(dir, "typo.spec.json");
+  writeFileSync(
+    typoPath,
+    JSON.stringify({
+      topics: [
+        {
+          name: "chat-updates",
+          path: "users/{id}/notes",
+          owner: "public",
+          visibility: "peruser",
+          subscribers: ["owner"],
+          payloadFields: ["id"],
+          authRequired: true,
+          proof: { ownerReceives: true },
+        },
+      ],
+    }),
+  );
+  const typo = run(["check", typoPath]);
+  assert.equal(typo.status, 2);
+  assert.match(typo.stderr, /visibility must be one of/);
+});

@@ -294,3 +294,230 @@ test("redact removes every secret occurrence", () => {
     "a [redacted] b [redacted]",
   );
 });
+
+// Gap-fill regression tests: fail-closed vocabulary. Every shape
+// below used to CLEAR; none of them may CLEAR again.
+
+for (const path of [
+  "users/:id/notes",
+  "users/:userId/notes",
+  "notes?userId={id}",
+  "notes?account={id}",
+  "notes?memberId={id}",
+  "notes?customer={id}",
+  "notes?uid={id}",
+  "users/{uid}/notes",
+  "members/{memberId}/notes",
+  "customers/{customerId}/notes",
+  "tenants/{tenantId}/notes",
+  "accounts/{accountId}/notes",
+]) {
+  test(`per-user path shape ${path} with public owner is LEAK`, () => {
+    const result = checkSpec(
+      spec([
+        cleanTopic({
+          path,
+          visibility: "public",
+          owner: "public",
+          subscribers: ["owner"],
+          payloadFields: ["id"],
+        }),
+      ]),
+    );
+    assert.equal(result.verdict, "LEAK", path);
+    assert.ok(rulesOf(result).includes("public-owner-per-user"), path);
+  });
+}
+
+test("unknown placeholder with public owner is REVIEW, stock symbol CLEAR", () => {
+  const unknown = checkSpec(
+    spec([
+      cleanTopic({
+        path: "things/{id}/updates",
+        visibility: "public",
+        owner: "public",
+        subscribers: ["owner"],
+        payloadFields: ["id"],
+      }),
+    ]),
+  );
+  assert.equal(unknown.verdict, "REVIEW");
+  assert.ok(rulesOf(unknown).includes("unknown-placeholder-public-owner"));
+  const stock = checkSpec(
+    spec([
+      cleanTopic({
+        path: "markets/{symbol}/ticks",
+        visibility: "public",
+        owner: "public",
+        subscribers: ["signed-out"],
+        payloadFields: ["symbol", "price"],
+        authRequired: false,
+      }),
+    ]),
+  );
+  assert.equal(stock.verdict, "CLEAR");
+});
+
+for (const kind of ["all", "any", "*", "everyone"]) {
+  test(`subscriber "${kind}" on per-user topic is signed-out LEAK`, () => {
+    const result = checkSpec(
+      spec([cleanTopic({ subscribers: ["owner", kind] })]),
+    );
+    assert.equal(result.verdict, "LEAK", kind);
+    assert.ok(rulesOf(result).includes("signed-out-subscribe-private"), kind);
+  });
+}
+
+for (const kind of [
+  "other_user",
+  "other_users",
+  "authenticated_users",
+  "logged-in",
+]) {
+  test(`subscriber "${kind}" on per-user topic is cross-account LEAK`, () => {
+    const result = checkSpec(
+      spec([cleanTopic({ subscribers: ["owner", kind] })]),
+    );
+    assert.equal(result.verdict, "LEAK", kind);
+    assert.ok(
+      rulesOf(result).includes("cross-account-subscribe-no-grant"),
+      kind,
+    );
+  });
+}
+
+test("unknown subscriber kind on private topic is REVIEW, public CLEAR", () => {
+  const priv = checkSpec(
+    spec([cleanTopic({ subscribers: ["owner", "team-members"] })]),
+  );
+  assert.equal(priv.verdict, "REVIEW");
+  assert.ok(rulesOf(priv).includes("unknown-subscriber-kind"));
+  const empty = checkSpec(spec([cleanTopic({ subscribers: ["owner", ""] })]));
+  assert.equal(empty.verdict, "REVIEW");
+  assert.ok(rulesOf(empty).includes("unknown-subscriber-kind"));
+  const pub = checkSpec(
+    spec([
+      cleanTopic({
+        path: "markets/{symbol}/ticks",
+        visibility: "public",
+        owner: "public",
+        subscribers: ["team-members"],
+        payloadFields: ["symbol"],
+        authRequired: false,
+      }),
+    ]),
+  );
+  assert.equal(pub.verdict, "CLEAR");
+});
+
+test("empty or missing owner on private/per-user topic is REVIEW", () => {
+  for (const overrides of [
+    { owner: "" },
+    { owner: "   " },
+    { owner: undefined },
+    { owner: "", visibility: "private" },
+    { owner: undefined, visibility: "private" },
+  ]) {
+    const result = checkSpec(spec([cleanTopic(overrides)]));
+    assert.equal(result.verdict, "REVIEW", JSON.stringify(overrides));
+    assert.ok(rulesOf(result).includes("missing-owner"));
+  }
+});
+
+test("nonexistent calendar expiry suppresses nothing", () => {
+  for (const expiry of ["2099-99-99", "2026-02-30", "2026-13-01"]) {
+    const parsed = parseSpec(
+      JSON.stringify({
+        topics: [cleanTopic({ payloadFields: ["deviceId"] })],
+        policy: {
+          allow: [
+            {
+              rule: "stable-pseudonymous-id",
+              topic: "chat-updates",
+              owner: "platform-team",
+              expiry,
+              rationale: "reviewed exception",
+            },
+          ],
+        },
+      }),
+    );
+    const result = checkSpec(parsed, "2026-12-21");
+    assert.equal(result.verdict, "REVIEW", expiry);
+    assert.ok(rulesOf(result).includes("invalid-allowlist"), expiry);
+    assert.ok(rulesOf(result).includes("stable-pseudonymous-id"), expiry);
+    assert.equal(result.suppressed.length, 0, expiry);
+  }
+  const leap = parseSpec(
+    JSON.stringify({
+      topics: [cleanTopic({ payloadFields: ["deviceId"] })],
+      policy: {
+        allow: [
+          {
+            rule: "stable-pseudonymous-id",
+            topic: "chat-updates",
+            owner: "platform-team",
+            expiry: "2028-02-29",
+            rationale: "leap day is a real date",
+          },
+        ],
+      },
+    }),
+  );
+  assert.equal(checkSpec(leap, "2026-12-21").verdict, "CLEAR");
+});
+
+test("empty topics and visibility typo are spec errors", () => {
+  assert.throws(
+    () => parseSpec(JSON.stringify({ topics: [] })),
+    /at least one topic/,
+  );
+  assert.throws(
+    () => spec([cleanTopic({ visibility: "peruser" })]),
+    /visibility must be one of/,
+  );
+  assert.throws(
+    () => spec([cleanTopic({ visibility: "publc" })]),
+    /visibility must be one of/,
+  );
+  const ok = spec([cleanTopic({ visibility: " Per-User " })]);
+  assert.equal(ok.topics[0].visibility, "per-user");
+});
+
+for (const field of ["headline", "summary", "snippet", "message"]) {
+  test(`content field ${field} in no-auth payload is LEAK`, () => {
+    const result = checkSpec(
+      spec([
+        cleanTopic({
+          payloadFields: ["conversationId", field],
+          authRequired: false,
+        }),
+      ]),
+    );
+    const finding = result.findings.find(
+      (f) => f.rule === "content-field-in-payload-no-auth",
+    );
+    assert.equal(finding.severity, "LEAK", field);
+  });
+}
+
+test("content matching is token-based both ways", () => {
+  const entitled = checkSpec(
+    spec([
+      cleanTopic({
+        payloadFields: ["entitledPlan"],
+        authRequired: false,
+      }),
+    ]),
+  );
+  assert.equal(entitled.verdict, "CLEAR");
+  for (const field of ["chatTitle", "file_name", "messageText", "subtitle"]) {
+    const result = checkSpec(
+      spec([cleanTopic({ payloadFields: [field], authRequired: false })]),
+    );
+    assert.ok(
+      rulesOf(result).includes("content-field-in-payload-no-auth"),
+      field,
+    );
+  }
+});

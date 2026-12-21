@@ -82,10 +82,13 @@ node dist/cli.js playbook notifygate.spec.json
 ```
 
 Rules include `public-owner-per-user`, `content-field-in-path`
-(title, subject, filename, preview, body), `content-field-in-payload-no-auth`,
+(title, headline, subject, filename, preview, summary, snippet,
+message, body), `content-field-in-payload-no-auth`,
 `signed-out-subscribe-private`, `cross-account-subscribe-no-grant`,
-`stable-pseudonymous-id`, `default-allow-new-topics` and
-`missing-owner-proof`. Full list: [docs/rules.md](docs/rules.md).
+`stable-pseudonymous-id`, `default-allow-new-topics`,
+`missing-owner-proof`, `missing-owner`, `unknown-subscriber-kind`
+and `unknown-placeholder-public-owner`. Full list:
+[docs/rules.md](docs/rules.md).
 
 Exceptions go in `policy.allow` and only count with an owner, an
 expiry date and a rationale. An expired or incomplete entry
@@ -144,6 +147,18 @@ NG_OWNER_TOKEN=demo-owner-token NG_OTHER_TOKEN=demo-other-token \
 - A genuinely public topic with no content fields is CLEAR by
   design. If your "public" topic carries private summaries, the
   spec must say so via payload fields and visibility.
+- The vocabulary fails closed, but it is still a vocabulary.
+  Per-user path shapes (`:param`, `{uid}`, `{memberId}`,
+  `?userId={id}` and friends), subscriber synonyms (`all`, `any`,
+  `*`, `everyone`, `other_user`, `authenticated_users`,
+  `logged-in`) and content fields are matched by word token after
+  camelCase splitting, so `chatTitle` and `file_name` flag while
+  `entitledPlan` does not. A subscriber kind, owner or placeholder
+  notifygate cannot classify on a private topic is REVIEW, never
+  CLEAR; an empty topic list or a visibility outside `public`,
+  `private`, `per-user` is a spec error. Names outside this
+  vocabulary can still hide meaning the checker cannot see, which
+  is what the probe and the REVIEW verdict are for.
 - notifygate does not fix your endpoint, rotate exposed data, or
   replace a penetration test.
 

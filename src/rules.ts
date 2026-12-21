@@ -21,14 +21,14 @@ export const RULES: RuleInfo[] = [
     id: "content-field-in-path",
     severity: "LEAK or REVIEW",
     title: "Content field inside the routing path",
-    why: "A title, subject, filename, preview or body in the topic path is a summary of the content, not harmless metadata. Every subscriber learns it, including subscribers who should never see the record.",
+    why: "A title, headline, subject, filename, preview, summary, snippet, message or body in the topic path is a summary of the content, not harmless metadata. Every subscriber learns it, including subscribers who should never see the record.",
     fix: "Route on opaque ids only. Keep titles and previews in the payload, behind the same authorization as the record itself.",
   },
   {
     id: "content-field-in-payload-no-auth",
     severity: "LEAK or REVIEW",
     title: "Content field in payload without auth",
-    why: "If subscribing needs no authentication and the payload carries a title, subject, filename, preview or body, the notification feed becomes a public copy of private content summaries.",
+    why: "If subscribing needs no authentication and the payload carries a title, headline, subject, filename, preview, summary, snippet, message or body, the notification feed becomes a public copy of private content summaries.",
     fix: "Require authentication to subscribe, authorize per topic, or strip content fields from the payload.",
   },
   {
@@ -80,9 +80,41 @@ export const RULES: RuleInfo[] = [
     why: "An allowlist entry without an accountable owner, an expiry date and a reason is a permanent mute button for a security finding.",
     fix: "Give every allowlist entry a rule, an owner, an expiry date (YYYY-MM-DD) and a rationale.",
   },
+  {
+    id: "missing-owner",
+    severity: "REVIEW",
+    title: "Private topic has no owner",
+    why: "A private or per-user topic with an empty or missing owner declares no account to authorize subscribers against, so nobody can tell from the spec who these events belong to.",
+    fix: "Name the account that owns the topic data in the owner field.",
+  },
+  {
+    id: "unknown-subscriber-kind",
+    severity: "REVIEW",
+    title: "Subscriber kind is not in the known vocabulary",
+    why: "notifygate only clears subscriber kinds it understands (owner, the signed-out group and the cross-account group). An unrecognized kind on a private topic might mean everyone, so it fails closed as REVIEW instead of passing silently.",
+    fix: "Use a known subscriber kind, or allowlist this rule with an owner, expiry and rationale if the kind is safe.",
+  },
+  {
+    id: "unknown-placeholder-public-owner",
+    severity: "REVIEW",
+    title: "Unknown path placeholder on a publicly owned topic",
+    why: "A placeholder notifygate cannot classify might be a per-user identifier in disguise. Combined with a public owner it fails closed as REVIEW rather than clearing a topic it does not understand.",
+    fix: "Rename the placeholder to say what it identifies, set the real owner, or allowlist this rule with an owner, expiry and rationale.",
+  },
 ];
 
-const CONTENT_FIELDS = ["title", "subject", "filename", "preview", "body"];
+const CONTENT_FIELDS = [
+  "title",
+  "subtitle",
+  "subject",
+  "filename",
+  "preview",
+  "body",
+  "headline",
+  "summary",
+  "snippet",
+  "message",
+];
 const STABLE_ID_FIELDS = [
   "stableid",
   "pseudonymousid",
@@ -91,7 +123,18 @@ const STABLE_ID_FIELDS = [
   "anonymousid",
   "fingerprint",
 ];
-const PUBLIC_OWNERS = new Set(["public", "anyone", "everyone", "*", "all"]);
+const PUBLIC_OWNERS = new Set([
+  "public",
+  "anyone",
+  "everyone",
+  "any",
+  "*",
+  "all",
+]);
+// Subscriber vocabulary. Kinds are normalized (lowercase, underscores
+// and spaces become hyphens) before lookup, so "other_user" and
+// "other-user" mean the same thing. Anything outside owner plus these
+// two groups is unknown and fails closed on private topics.
 const SIGNED_OUT = new Set([
   "signed-out",
   "signedout",
@@ -100,6 +143,10 @@ const SIGNED_OUT = new Set([
   "public",
   "anyone",
   "unauthenticated",
+  "all",
+  "any",
+  "*",
+  "everyone",
 ]);
 const CROSS_ACCOUNT = new Set([
   "other-account",
@@ -109,22 +156,125 @@ const CROSS_ACCOUNT = new Set([
   "any-signed-in",
   "authenticated",
   "other",
+  "other-user",
+  "other-users",
+  "authenticated-user",
+  "authenticated-users",
+  "logged-in",
+]);
+const KNOWN_SUBSCRIBERS = new Set(["owner", ...SIGNED_OUT, ...CROSS_ACCOUNT]);
+// Placeholder names that identify a person or account, matched per
+// token after camelCase splitting: {userId}, {memberId}, {uid},
+// {tenantId} and friends all land here.
+const PERSON_TOKENS = new Set([
+  "user",
+  "account",
+  "owner",
+  "member",
+  "customer",
+  "tenant",
+  "uid",
+]);
+// Placeholders that are known not to identify a person, so a public
+// owner on them stays CLEAR (a stock {symbol} is the classic case).
+// Content placeholders are known too; they get their own finding.
+const NEUTRAL_PLACEHOLDERS = new Set([
+  "symbol",
+  "ticker",
+  "conversationid",
+  "chatid",
+  "topicid",
+  "channelid",
+  "roomid",
+  "alertid",
+  "eventid",
 ]);
 
 function normalize(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
+/**
+ * Split an identifier or path into lowercase word tokens:
+ * "chatTitle" -> ["chat", "title"], "file_name" -> ["file", "name"],
+ * "entitledPlan" -> ["entitled", "plan"] (no "title" hiding inside).
+ */
+function tokensOf(text: string): string[] {
+  return text
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length > 0);
+}
+
+function singular(token: string): string {
+  return token.length > 3 && token.endsWith("s") ? token.slice(0, -1) : token;
+}
+
 function contentFieldsIn(text: string): string[] {
-  const flat = normalize(text);
-  return CONTENT_FIELDS.filter((field) => flat.includes(field));
+  const tokens = tokensOf(text).map(singular);
+  const found = CONTENT_FIELDS.filter((field) => tokens.includes(field));
+  // "file_name" and "fileName" tokenize to file + name; the joined
+  // pair is the filename content field.
+  for (let i = 0; i + 1 < tokens.length; i++) {
+    if (tokens[i] === "file" && tokens[i + 1] === "name") {
+      if (!found.includes("filename")) found.push("filename");
+    }
+  }
+  return found;
+}
+
+/** Placeholder names in a path template: {name}, ${name} and :name. */
+function placeholdersIn(path: string): { brace: string[]; colon: string[] } {
+  const brace: string[] = [];
+  for (const match of path.matchAll(/\$\{([^}]*)\}|\{([^}]*)\}/g)) {
+    brace.push((match[1] ?? match[2] ?? "").trim());
+  }
+  const colon: string[] = [];
+  for (const match of path.matchAll(
+    /(?:^|[/:?&=]):([A-Za-z_][A-Za-z0-9_]*)/g,
+  )) {
+    colon.push(match[1] ?? "");
+  }
+  return { brace, colon };
+}
+
+function isPersonName(name: string): boolean {
+  return tokensOf(name).some((token) => PERSON_TOKENS.has(singular(token)));
 }
 
 function isPerUser(topic: Topic): boolean {
   if (topic.visibility === "per-user") return true;
-  // A user placeholder in the path makes the topic per-user even when
+  // A per-user shape in the path makes the topic per-user even when
   // the spec calls it public; the path shape wins over the label.
-  return /\{(user|account|owner)[a-z]*\}/i.test(topic.path);
+  // Shapes: any Express-style :param, a person placeholder such as
+  // {uid} or {memberId}, and a person query key carrying a
+  // placeholder value such as notes?userId={id}.
+  const { brace, colon } = placeholdersIn(topic.path);
+  if (colon.length > 0) return true;
+  if (brace.some(isPersonName)) return true;
+  const query = topic.path.split("?")[1] ?? "";
+  for (const pair of query.split("&")) {
+    const [key = "", value = ""] = pair.split("=");
+    if (isPersonName(key) && /\{[^}]*\}|:[A-Za-z_]/.test(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Brace placeholders notifygate cannot classify as person, neutral
+ * or content. On a publicly owned topic these fail closed.
+ */
+function unknownPlaceholders(topic: Topic): string[] {
+  return placeholdersIn(topic.path).brace.filter((name) => {
+    if (isPersonName(name)) return false;
+    if (NEUTRAL_PLACEHOLDERS.has(normalize(name))) return false;
+    if (contentFieldsIn(name).length > 0) return false;
+    return true;
+  });
 }
 
 function isPrivateLike(topic: Topic): boolean {
@@ -153,6 +303,31 @@ function topicFindings(topic: Topic): Finding[] {
     );
   }
 
+  if (privateLike && topic.owner.trim() === "") {
+    add(
+      "missing-owner",
+      "REVIEW",
+      `topic "${topic.name}" is ${topic.visibility} but its owner is empty or missing; the spec names no account to authorize subscribers against`,
+      "name the account that owns the topic data in the owner field",
+    );
+  }
+
+  // Only when the topic is not already known per-user: there the
+  // public-owner LEAK above is the finding, and this REVIEW would
+  // just be noise on top of it.
+  const unknown = perUser ? [] : unknownPlaceholders(topic);
+  if (
+    unknown.length > 0 &&
+    PUBLIC_OWNERS.has(topic.owner.trim().toLowerCase())
+  ) {
+    add(
+      "unknown-placeholder-public-owner",
+      "REVIEW",
+      `topic "${topic.name}" routes on placeholder(s) ${unknown.map((name) => `{${name}}`).join(", ")} that notifygate cannot classify, with a public owner; an unclassified placeholder might identify a person`,
+      "rename the placeholder to say what it identifies, set the real owner, or allowlist with owner and expiry",
+    );
+  }
+
   const pathFields = contentFieldsIn(topic.path);
   if (pathFields.length > 0) {
     add(
@@ -176,7 +351,18 @@ function topicFindings(topic: Topic): Finding[] {
   }
 
   for (const subscriber of topic.subscribers) {
-    const kind = subscriber.kind.trim().toLowerCase();
+    const kind = subscriber.kind
+      .trim()
+      .toLowerCase()
+      .replace(/[\s_]+/g, "-");
+    if (privateLike && !KNOWN_SUBSCRIBERS.has(kind)) {
+      add(
+        "unknown-subscriber-kind",
+        "REVIEW",
+        `topic "${topic.name}" is ${topic.visibility} but subscriber kind "${subscriber.kind || "(empty)"}" is not in the known vocabulary (owner, signed-out group, cross-account group); an unrecognized kind might mean everyone`,
+        "use a known subscriber kind, or allowlist this rule with an owner, expiry and rationale",
+      );
+    }
     if (privateLike && SIGNED_OUT.has(kind)) {
       add(
         "signed-out-subscribe-private",
@@ -234,6 +420,18 @@ function allowState(
     return "invalid";
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(entry.expiry)) return "invalid";
+  // The date must exist on the calendar: 2099-99-99 and 2026-02-30
+  // match the shape but roll over to a different day when parsed, so
+  // a round-trip mismatch means the entry suppresses nothing.
+  const [year = 0, month = 0, day = 0] = entry.expiry.split("-").map(Number);
+  const parsed = new Date(Date.UTC(2000, month - 1, day));
+  parsed.setUTCFullYear(year);
+  const roundTrip = [
+    String(parsed.getUTCFullYear()).padStart(4, "0"),
+    String(parsed.getUTCMonth() + 1).padStart(2, "0"),
+    String(parsed.getUTCDate()).padStart(2, "0"),
+  ].join("-");
+  if (roundTrip !== entry.expiry) return "invalid";
   if (entry.expiry < today) return "expired";
   return "valid";
 }
