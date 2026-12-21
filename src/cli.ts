@@ -334,7 +334,7 @@ function cmdPlaybook(args: Args): number {
     "4. Default new topics to deny, so the next feature does not inherit public access.",
     "5. Prove the fix both ways: probe with owner, other-account and signed-out clients. Only the owner may receive an event, and the owner must receive one.",
     "6. Record proof.ownerReceives in the spec and gate CI on notifygate check, so the regression cannot ship silently.",
-    "7. Allowlist only with an owner, an expiry and a rationale. Expired entries bring the finding back on purpose.",
+    "7. Allowlist only with a non-blank owner, an expiry within two years and a non-blank rationale. Expired entries bring the finding back on purpose.",
   ];
   for (const step of steps) console.log(step);
   return 0;

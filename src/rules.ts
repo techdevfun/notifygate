@@ -21,14 +21,14 @@ export const RULES: RuleInfo[] = [
     id: "content-field-in-path",
     severity: "LEAK or REVIEW",
     title: "Content field inside the routing path",
-    why: "A title, headline, subject, filename, preview, summary, snippet, message or body in the topic path is a summary of the content, not harmless metadata. Every subscriber learns it, including subscribers who should never see the record.",
+    why: "A title, headline, subject, filename, preview, summary, snippet, message, body, description, caption, excerpt, text or content field in the topic path is a summary of the content, not harmless metadata. Every subscriber learns it, including subscribers who should never see the record.",
     fix: "Route on opaque ids only. Keep titles and previews in the payload, behind the same authorization as the record itself.",
   },
   {
     id: "content-field-in-payload-no-auth",
     severity: "LEAK or REVIEW",
     title: "Content field in payload without auth",
-    why: "If subscribing needs no authentication and the payload carries a title, headline, subject, filename, preview, summary, snippet, message or body, the notification feed becomes a public copy of private content summaries.",
+    why: "If subscribing needs no authentication and the payload carries a title, headline, subject, filename, preview, summary, snippet, message, body, description, caption, excerpt, text or content field, the notification feed becomes a public copy of private content summaries.",
     fix: "Require authentication to subscribe, authorize per topic, or strip content fields from the payload.",
   },
   {
@@ -77,8 +77,8 @@ export const RULES: RuleInfo[] = [
     id: "invalid-allowlist",
     severity: "REVIEW",
     title: "Allowlist entry is missing owner, expiry or rationale",
-    why: "An allowlist entry without an accountable owner, an expiry date and a reason is a permanent mute button for a security finding.",
-    fix: "Give every allowlist entry a rule, an owner, an expiry date (YYYY-MM-DD) and a rationale.",
+    why: "An allowlist entry without an accountable owner, an expiry date and a reason is a permanent mute button for a security finding. Whitespace-only owner or rationale fields count as missing, and an expiry more than two years out is invalid: exceptions must be re-decided, not parked until 9999.",
+    fix: "Give every allowlist entry a rule, a non-blank owner, a real YYYY-MM-DD expiry within two years, and a non-blank rationale.",
   },
   {
     id: "missing-owner",
@@ -101,6 +101,13 @@ export const RULES: RuleInfo[] = [
     why: "A placeholder notifygate cannot classify might be a per-user identifier in disguise. Combined with a public owner it fails closed as REVIEW rather than clearing a topic it does not understand.",
     fix: "Rename the placeholder to say what it identifies, set the real owner, or allowlist this rule with an owner, expiry and rationale.",
   },
+  {
+    id: "public-owner-private-topic",
+    severity: "REVIEW",
+    title: "Private topic owned by the public",
+    why: "A topic declared private whose owner is a public synonym (world, anonymous, guest, everyone and friends) contradicts itself: the spec names no account to authorize subscribers against, so notifygate cannot tell a reviewed public feed from a mislabeled private one.",
+    fix: "Either declare the topic public on purpose, or set the owner to the account that owns the data.",
+  },
 ];
 
 const CONTENT_FIELDS = [
@@ -114,6 +121,11 @@ const CONTENT_FIELDS = [
   "summary",
   "snippet",
   "message",
+  "description",
+  "caption",
+  "excerpt",
+  "text",
+  "content",
 ];
 const STABLE_ID_FIELDS = [
   "stableid",
@@ -121,15 +133,40 @@ const STABLE_ID_FIELDS = [
   "deviceid",
   "installid",
   "anonymousid",
+  "trackingid",
+  "visitorid",
   "fingerprint",
 ];
+// Owner values that mean "the public", compared after normalization
+// (trim, lowercase, underscores/spaces become hyphens, surrounding
+// punctuation stripped, so " Public. " and "signed_out" land here).
+// "system" is deliberately absent: it can be a real service account.
+// Any other non-empty owner is taken as a named account declaration;
+// an empty owner on a private topic is REVIEW (missing-owner).
 const PUBLIC_OWNERS = new Set([
   "public",
   "anyone",
   "everyone",
+  "everybody",
   "any",
   "*",
   "all",
+  "world",
+  "anonymous",
+  "anon",
+  "guest",
+  "guests",
+  "visitor",
+  "visitors",
+  "internet",
+  "none",
+  "unauthenticated",
+  "signed-out",
+  "signedout",
+  "public-users",
+  "all-users",
+  "any-user",
+  "every-user",
 ]);
 // Subscriber vocabulary. Kinds are normalized (lowercase, underscores
 // and spaces become hyphens) before lookup, so "other_user" and
@@ -195,6 +232,26 @@ function normalize(value: string): string {
 }
 
 /**
+ * Normalize an owner or subscriber-kind label before vocabulary
+ * lookup: trim, lowercase, underscores and spaces become hyphens,
+ * and surrounding punctuation is stripped, so " Public. ",
+ * "signed_out" and "all." classify the same as their bare forms.
+ * The "*" wildcard survives.
+ */
+function normalizeLabel(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-")
+    .replace(/^[^a-z0-9*]+/, "")
+    .replace(/[^a-z0-9*]+$/, "");
+}
+
+function isPublicOwner(owner: string): boolean {
+  return PUBLIC_OWNERS.has(normalizeLabel(owner));
+}
+
+/**
  * Split an identifier or path into lowercase word tokens:
  * "chatTitle" -> ["chat", "title"], "file_name" -> ["file", "name"],
  * "entitledPlan" -> ["entitled", "plan"] (no "title" hiding inside).
@@ -225,11 +282,35 @@ function contentFieldsIn(text: string): string[] {
   return found;
 }
 
-/** Placeholder names in a path template: {name}, ${name} and :name. */
-function placeholdersIn(path: string): { brace: string[]; colon: string[] } {
-  const brace: string[] = [];
-  for (const match of path.matchAll(/\$\{([^}]*)\}|\{([^}]*)\}/g)) {
-    brace.push((match[1] ?? match[2] ?? "").trim());
+/**
+ * Clean one placeholder name: trim, drop a Next.js catch-all "..."
+ * prefix, and drop a Flask-style converter prefix, so
+ * "<int:user_id>" and "[...slug]" classify as "user_id" and "slug".
+ */
+function cleanPlaceholderName(raw: string): string {
+  let name = raw.trim().replace(/^\.+/, "");
+  const converter = name.lastIndexOf(":");
+  if (converter >= 0) name = name.slice(converter + 1).trim();
+  return name;
+}
+
+/**
+ * Placeholder names in a path template, by syntax family:
+ * templated covers {name}, ${name}, [name] (Next.js) and <name>
+ * (Flask, including <int:user_id>); colon covers Express :name.
+ */
+function placeholdersIn(path: string): {
+  templated: string[];
+  colon: string[];
+} {
+  const templated: string[] = [];
+  for (const match of path.matchAll(
+    /\$\{([^}]*)\}|\{([^}]*)\}|\[([^\]]*)\]|<([^<>]*)>/g,
+  )) {
+    const name = cleanPlaceholderName(
+      match[1] ?? match[2] ?? match[3] ?? match[4] ?? "",
+    );
+    if (name !== "") templated.push(name);
   }
   const colon: string[] = [];
   for (const match of path.matchAll(
@@ -237,27 +318,60 @@ function placeholdersIn(path: string): { brace: string[]; colon: string[] } {
   )) {
     colon.push(match[1] ?? "");
   }
-  return { brace, colon };
+  return { templated, colon };
 }
 
 function isPersonName(name: string): boolean {
   return tokensOf(name).some((token) => PERSON_TOKENS.has(singular(token)));
 }
 
+const PERSON_SEGMENTS = new Set([
+  "user",
+  "users",
+  "account",
+  "accounts",
+  "member",
+  "members",
+  "customer",
+  "customers",
+  "tenant",
+  "tenants",
+  "owner",
+  "owners",
+]);
+
 function isPerUser(topic: Topic): boolean {
   if (topic.visibility === "per-user") return true;
   // A per-user shape in the path makes the topic per-user even when
   // the spec calls it public; the path shape wins over the label.
-  // Shapes: any Express-style :param, a person placeholder such as
-  // {uid} or {memberId}, and a person query key carrying a
-  // placeholder value such as notes?userId={id}.
-  const { brace, colon } = placeholdersIn(topic.path);
-  if (colon.length > 0) return true;
-  if (brace.some(isPersonName)) return true;
-  const query = topic.path.split("?")[1] ?? "";
+  // Shapes: an Express-style :param that is not a known neutral
+  // (:symbol, :ticker, :roomId, :channelId stay public, :id and
+  // :userId do not), a person placeholder in any template syntax
+  // ({uid}, [userId], <int:user_id>), a person query key carrying
+  // any value (notes?userId={id} and the literal notes?uid=12345
+  // alike), and a literal id segment after a person segment
+  // (users/12345).
+  const { templated, colon } = placeholdersIn(topic.path);
+  if (colon.some((name) => !NEUTRAL_PLACEHOLDERS.has(normalize(name)))) {
+    return true;
+  }
+  if (templated.some(isPersonName)) return true;
+  const [pathPart = "", query = ""] = topic.path.split("?");
   for (const pair of query.split("&")) {
-    const [key = "", value = ""] = pair.split("=");
-    if (isPersonName(key) && /\{[^}]*\}|:[A-Za-z_]/.test(value)) {
+    const eq = pair.indexOf("=");
+    if (eq < 0) continue;
+    const key = pair.slice(0, eq);
+    const value = pair.slice(eq + 1);
+    if (isPersonName(key) && value.trim() !== "") return true;
+  }
+  const segments = pathPart.split("/").filter((s) => s !== "");
+  for (let i = 0; i + 1 < segments.length; i++) {
+    const segment = (segments[i] ?? "").toLowerCase();
+    const next = segments[i + 1] ?? "";
+    if (
+      PERSON_SEGMENTS.has(segment) &&
+      /^[A-Za-z]*[_-]?[0-9][A-Za-z0-9_-]*$/.test(next)
+    ) {
       return true;
     }
   }
@@ -265,11 +379,13 @@ function isPerUser(topic: Topic): boolean {
 }
 
 /**
- * Brace placeholders notifygate cannot classify as person, neutral
- * or content. On a publicly owned topic these fail closed.
+ * Templated placeholders ({name}, [name], <name>) notifygate cannot
+ * classify as person, neutral or content. On a publicly owned topic
+ * these fail closed. Unknown colon params are already per-user, so
+ * they never reach this list.
  */
 function unknownPlaceholders(topic: Topic): string[] {
-  return placeholdersIn(topic.path).brace.filter((name) => {
+  return placeholdersIn(topic.path).templated.filter((name) => {
     if (isPersonName(name)) return false;
     if (NEUTRAL_PLACEHOLDERS.has(normalize(name))) return false;
     if (contentFieldsIn(name).length > 0) return false;
@@ -294,12 +410,21 @@ function topicFindings(topic: Topic): Finding[] {
     findings.push({ rule, severity, topic: topic.name, message, fix });
   };
 
-  if (perUser && PUBLIC_OWNERS.has(topic.owner.trim().toLowerCase())) {
+  if (perUser && isPublicOwner(topic.owner)) {
     add(
       "public-owner-per-user",
       "LEAK",
       `topic "${topic.name}" is per-user but its owner is "${topic.owner}"; the user id in the path routes events, it does not authorize subscribers`,
       "set the owner to the data-owning account and authorize subscribers against it",
+    );
+  }
+
+  if (!perUser && privateLike && isPublicOwner(topic.owner)) {
+    add(
+      "public-owner-private-topic",
+      "REVIEW",
+      `topic "${topic.name}" is declared ${topic.visibility} but its owner is "${topic.owner}"; the spec names no account to authorize subscribers against`,
+      "declare the topic public on purpose, or set the owner to the data-owning account",
     );
   }
 
@@ -316,14 +441,11 @@ function topicFindings(topic: Topic): Finding[] {
   // public-owner LEAK above is the finding, and this REVIEW would
   // just be noise on top of it.
   const unknown = perUser ? [] : unknownPlaceholders(topic);
-  if (
-    unknown.length > 0 &&
-    PUBLIC_OWNERS.has(topic.owner.trim().toLowerCase())
-  ) {
+  if (unknown.length > 0 && isPublicOwner(topic.owner)) {
     add(
       "unknown-placeholder-public-owner",
       "REVIEW",
-      `topic "${topic.name}" routes on placeholder(s) ${unknown.map((name) => `{${name}}`).join(", ")} that notifygate cannot classify, with a public owner; an unclassified placeholder might identify a person`,
+      `topic "${topic.name}" routes on placeholder(s) ${unknown.map((name) => `"${name}"`).join(", ")} that notifygate cannot classify, with a public owner; an unclassified placeholder might identify a person`,
       "rename the placeholder to say what it identifies, set the real owner, or allowlist with owner and expiry",
     );
   }
@@ -351,10 +473,7 @@ function topicFindings(topic: Topic): Finding[] {
   }
 
   for (const subscriber of topic.subscribers) {
-    const kind = subscriber.kind
-      .trim()
-      .toLowerCase()
-      .replace(/[\s_]+/g, "-");
+    const kind = normalizeLabel(subscriber.kind);
     if (privateLike && !KNOWN_SUBSCRIBERS.has(kind)) {
       add(
         "unknown-subscriber-kind",
@@ -412,18 +531,36 @@ function topicFindings(topic: Topic): Finding[] {
   return findings;
 }
 
+/** Today plus two calendar years, clamped (Feb 29 becomes Feb 28). */
+function expiryCap(today: string): string {
+  const [year = 0, month = 1, day = 1] = today.split("-").map(Number);
+  const cap = new Date(Date.UTC(2000, month - 1, day));
+  cap.setUTCFullYear(year + 2);
+  if (cap.getUTCMonth() !== month - 1) cap.setUTCDate(0);
+  return [
+    String(cap.getUTCFullYear()).padStart(4, "0"),
+    String(cap.getUTCMonth() + 1).padStart(2, "0"),
+    String(cap.getUTCDate()).padStart(2, "0"),
+  ].join("-");
+}
+
 function allowState(
   entry: AllowEntry,
   today: string,
 ): "valid" | "expired" | "invalid" {
-  if (!entry.rule || !entry.owner || !entry.expiry || !entry.rationale) {
-    return "invalid";
-  }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(entry.expiry)) return "invalid";
+  // Every field is trimmed first: a whitespace-only owner or
+  // rationale is a missing owner or rationale, not an accountable
+  // exception, and suppresses nothing.
+  const rule = entry.rule.trim();
+  const owner = entry.owner.trim();
+  const expiry = entry.expiry.trim();
+  const rationale = entry.rationale.trim();
+  if (!rule || !owner || !expiry || !rationale) return "invalid";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(expiry)) return "invalid";
   // The date must exist on the calendar: 2099-99-99 and 2026-02-30
   // match the shape but roll over to a different day when parsed, so
   // a round-trip mismatch means the entry suppresses nothing.
-  const [year = 0, month = 0, day = 0] = entry.expiry.split("-").map(Number);
+  const [year = 0, month = 0, day = 0] = expiry.split("-").map(Number);
   const parsed = new Date(Date.UTC(2000, month - 1, day));
   parsed.setUTCFullYear(year);
   const roundTrip = [
@@ -431,8 +568,12 @@ function allowState(
     String(parsed.getUTCMonth() + 1).padStart(2, "0"),
     String(parsed.getUTCDate()).padStart(2, "0"),
   ].join("-");
-  if (roundTrip !== entry.expiry) return "invalid";
-  if (entry.expiry < today) return "expired";
+  if (roundTrip !== expiry) return "invalid";
+  // Cap: an expiry more than two years out is invalid, so an entry
+  // dated 9999-12-31 cannot suppress a finding forever. Exceptions
+  // are re-decided within two years or not at all.
+  if (expiry > expiryCap(today)) return "invalid";
+  if (expiry < today) return "expired";
   return "valid";
 }
 
@@ -440,7 +581,7 @@ export function checkSpec(spec: Spec, today?: string): CheckResult {
   const day = today ?? new Date().toISOString().slice(0, 10);
   const raw: Finding[] = [];
   for (const topic of spec.topics) raw.push(...topicFindings(topic));
-  if (spec.defaultTopicAccess === "allow") {
+  if (spec.defaultTopicAccess.trim().toLowerCase() === "allow") {
     raw.push({
       rule: "default-allow-new-topics",
       severity: "REVIEW",
@@ -462,17 +603,17 @@ export function checkSpec(spec: Spec, today?: string): CheckResult {
       findings.push({
         rule: "expired-allowlist",
         severity: "REVIEW",
-        topic: entry.topic || "(spec)",
-        message: `allowlist entry for rule "${entry.rule}" expired on ${entry.expiry} (owner: ${entry.owner}); the original finding applies again`,
+        topic: entry.topic.trim() || "(spec)",
+        message: `allowlist entry for rule "${entry.rule.trim()}" expired on ${entry.expiry.trim()} (owner: ${entry.owner.trim()}); the original finding applies again`,
         fix: "renew with a fresh expiry and rationale, or fix the finding",
       });
     } else {
       findings.push({
         rule: "invalid-allowlist",
         severity: "REVIEW",
-        topic: entry.topic || "(spec)",
-        message: `allowlist entry for rule "${entry.rule || "(missing)"}" lacks an owner, a YYYY-MM-DD expiry or a rationale; it suppresses nothing`,
-        fix: "give the entry a rule, owner, expiry and rationale",
+        topic: entry.topic.trim() || "(spec)",
+        message: `allowlist entry for rule "${entry.rule.trim() || "(missing)"}" lacks a non-blank owner, a real YYYY-MM-DD expiry within two years, or a non-blank rationale; it suppresses nothing`,
+        fix: "give the entry a rule, a non-blank owner, an expiry within two years and a non-blank rationale",
       });
     }
   }
@@ -480,8 +621,8 @@ export function checkSpec(spec: Spec, today?: string): CheckResult {
   for (const finding of raw) {
     const covered = validAllow.some(
       (entry) =>
-        entry.rule === finding.rule &&
-        (entry.topic === "" || entry.topic === finding.topic),
+        entry.rule.trim() === finding.rule &&
+        (entry.topic.trim() === "" || entry.topic.trim() === finding.topic),
     );
     if (covered) suppressed.push(finding);
     else findings.push(finding);

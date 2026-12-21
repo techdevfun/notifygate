@@ -195,3 +195,55 @@ test("empty topics and visibility typo exit 2 with a clear error", () => {
   assert.equal(typo.status, 2);
   assert.match(typo.stderr, /visibility must be one of/);
 });
+
+test("mistyped subscribers/payloadFields exit 2 with a spec error", () => {
+  const dir = mkdtempSync(join(tmpdir(), "notifygate-"));
+  const base = {
+    name: "chat-updates",
+    path: "users/{userId}/notes",
+    owner: "account",
+    visibility: "per-user",
+    subscribers: ["owner"],
+    payloadFields: ["id"],
+    authRequired: true,
+    proof: { ownerReceives: true },
+  };
+  for (const [topic, pattern] of [
+    [{ ...base, subscribers: "everyone" }, /subscribers must be an array/],
+    [{ ...base, payloadFields: "title" }, /payloadFields must be an array/],
+    [{ ...base, payloadFields: ["id", 42] }, /must be a string/],
+  ]) {
+    const path = join(dir, "spec.json");
+    writeFileSync(path, JSON.stringify({ topics: [topic] }));
+    const res = run(["check", path]);
+    assert.equal(res.status, 2, pattern.source);
+    assert.match(res.stderr, pattern);
+  }
+});
+
+test("defaultTopicAccess with trailing space still reviews as allow", () => {
+  const dir = mkdtempSync(join(tmpdir(), "notifygate-"));
+  const path = join(dir, "spec.json");
+  writeFileSync(
+    path,
+    JSON.stringify({
+      defaultTopicAccess: "allow ",
+      topics: [
+        {
+          name: "chat-updates",
+          path: "users/{userId}/notes",
+          owner: "account",
+          visibility: "per-user",
+          subscribers: ["owner"],
+          payloadFields: ["id"],
+          authRequired: true,
+          proof: { ownerReceives: true },
+        },
+      ],
+    }),
+  );
+  const res = run(["check", path]);
+  assert.equal(res.status, 2);
+  assert.match(res.stdout, /verdict: REVIEW/);
+  assert.match(res.stdout, /default-allow-new-topics/);
+});
