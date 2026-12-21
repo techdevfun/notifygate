@@ -153,3 +153,127 @@ test("probe with empty token env exits 2 without probing", async () => {
   assert.equal(res.status, 2);
   assert.match(res.stderr, /NG_MISSING_TOKEN is empty/);
 });
+
+/**
+ * Topic-aware SSE fixture: the private topic leaks to every client,
+ * the public topic only reaches the owner. Records every request
+ * URL so tests can prove which topic was actually subscribed.
+ */
+function startTopicServer() {
+  const seen = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    seen.push(url);
+    const authorized = req.headers.authorization === `Bearer ${OWNER_TOKEN}`;
+    const topic = url.searchParams.get("topic");
+    res.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache",
+    });
+    res.write(": subscribed\n\n");
+    const timer = setTimeout(() => {
+      if (topic === "private-topic" || authorized) {
+        res.write('data: {"kind":"chat-updated"}\n\n');
+      }
+    }, 150);
+    req.on("close", () => clearTimeout(timer));
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      resolve({ server, port: server.address().port, seen });
+    });
+  });
+}
+
+function runProbeUrl(url, topic) {
+  return new Promise((resolve) => {
+    const child = spawn(
+      "node",
+      [
+        CLI,
+        "probe",
+        "--url",
+        url,
+        "--topic",
+        topic,
+        "--owner-token-env",
+        "NG_OWNER_TOKEN",
+        "--other-token-env",
+        "NG_OTHER_TOKEN",
+        "--wait",
+        "1",
+      ],
+      {
+        env: {
+          ...process.env,
+          NG_OWNER_TOKEN: OWNER_TOKEN,
+          NG_OTHER_TOKEN: OTHER_TOKEN,
+        },
+      },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+test("probe --topic wins over a topic already in the URL", async () => {
+  const fixture = await startTopicServer();
+  try {
+    const res = await runProbeUrl(
+      `http://127.0.0.1:${fixture.port}/events?topic=public-topic`,
+      "private-topic",
+    );
+    // The private topic leaks to all three clients; probing the
+    // public topic from the URL instead would have said CLEAR.
+    assert.equal(res.status, 1);
+    assert.match(res.stdout, /verdict: LEAK/);
+    assert.match(res.stdout, /topic "private-topic"/);
+    assert.equal(fixture.seen.length, 3);
+    for (const url of fixture.seen) {
+      assert.deepEqual(url.searchParams.getAll("topic"), ["private-topic"]);
+    }
+  } finally {
+    fixture.server.close();
+  }
+});
+
+test("probe --topic replaces duplicate topic params, keeps others", async () => {
+  const fixture = await startTopicServer();
+  try {
+    const res = await runProbeUrl(
+      `http://127.0.0.1:${fixture.port}/events?topic=public-topic&foo=bar&topic=other-public`,
+      "private-topic",
+    );
+    assert.equal(res.status, 1);
+    assert.match(res.stdout, /topic "private-topic"/);
+    assert.equal(fixture.seen.length, 3);
+    for (const url of fixture.seen) {
+      assert.deepEqual(url.searchParams.getAll("topic"), ["private-topic"]);
+      assert.equal(url.searchParams.get("foo"), "bar");
+    }
+  } finally {
+    fixture.server.close();
+  }
+});
+
+test("probe --topic public wins over a private topic in the URL", async () => {
+  const fixture = await startTopicServer();
+  try {
+    const res = await runProbeUrl(
+      `http://127.0.0.1:${fixture.port}/events?topic=private-topic`,
+      "public-topic",
+    );
+    assert.equal(res.status, 0);
+    assert.match(res.stdout, /verdict: CLEAR/);
+    assert.match(res.stdout, /topic "public-topic"/);
+    assert.equal(fixture.seen.length, 3);
+    for (const url of fixture.seen) {
+      assert.deepEqual(url.searchParams.getAll("topic"), ["public-topic"]);
+    }
+  } finally {
+    fixture.server.close();
+  }
+});

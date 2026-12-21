@@ -82,8 +82,11 @@ node dist/cli.js playbook notifygate.spec.json
 ```
 
 Rules include `public-owner-per-user`, `content-field-in-path`
-(title, headline, subject, filename, preview, summary, snippet,
-message, body, description, caption, excerpt, text, content),
+(title, headline, subject, filename, document name, attachment
+name, preview, summary, snippet, message, body, description,
+caption, excerpt, heading, abstract, text, content; metadata
+shapes such as `contentType`, `messageId`, `messageCount`,
+`bodySize` and `titleCase` do not flag),
 `content-field-in-payload-no-auth`,
 `signed-out-subscribe-private`, `cross-account-subscribe-no-grant`,
 `stable-pseudonymous-id`, `default-allow-new-topics`,
@@ -120,6 +123,10 @@ node dist/cli.js probe \
 Tokens are read from the named environment variables, sent only as
 an `Authorization` header, and never printed. The probe subscribes
 read-only to one topic for a bounded window; it never publishes.
+`--topic` always wins: if the URL already carries a `topic` query
+parameter (even duplicated), it is replaced with the `--topic`
+value, other parameters are kept, and the topic printed in the
+report is the topic actually probed.
 Trigger a real event for the owner during the window, or the
 verdict is REVIEW: the fix is not proven.
 
@@ -153,27 +160,39 @@ NG_OWNER_TOKEN=demo-owner-token NG_OTHER_TOKEN=demo-other-token \
   spec must say so via payload fields and visibility.
 - The vocabulary fails closed, but it is still a vocabulary.
   Per-user path shapes (`:id`, `:userId`, `{uid}`, `[userId]`,
-  `<int:user_id>`, `?userId={id}`, the literal `?uid=12345` and
-  friends; known neutral params such as `:symbol`, `:roomId` and
-  `[symbol]` stay public), public-owner synonyms (`world`,
-  `anonymous`, `guest`, `guests`, `everybody`, `internet`, `none`,
-  `visitor`, `unauthenticated` and friends, compared after trim,
-  case and trailing-punctuation normalization, so ` Public. `
-  counts), subscriber synonyms (`all`, `any`, `*`, `everyone`,
+  `<int:user_id>`, `{personId}`, `?userId={id}`, the literals
+  `?uid=12345` and `?personId=123` and friends; known neutral
+  params such as `:symbol`, `:room`, `:roomId`, `{region}` and
+  `[symbol]` stay public, matched by base name with any `Id`
+  suffix stripped, so `team`, `teamId` and `:teamId` classify
+  the same while `userId` and `memberId` stay per-user),
+  public-owner synonyms (`world`, `anonymous`, `guest`, `guests`,
+  `everybody`, `anybody`, `global`, `open`, `public-access`,
+  `the-public`, `general-public`, `logged-out`, `world-readable`,
+  `unrestricted`, `broadcast`, `internet`, `none`, `visitor`,
+  `unauthenticated` and friends, compared after trim, case and
+  punctuation normalization, so ` Public. ` and `public access`
+  count), subscriber synonyms (`all`, `any`, `*`, `everyone`,
   `other_user`, `authenticated_users`, `logged-in`) and content
   fields are matched by word token after camelCase splitting, so
-  `chatTitle`, `notificationText` and `file_name` flag while
-  `entitledPlan` does not. A bare `name` token is deliberately
-  not a content field, so `chatName` alone does not flag. An
-  unknown subscriber kind or placeholder on a private or
-  publicly owned topic is REVIEW, never CLEAR; an empty owner on
-  a private topic is REVIEW, and a public-synonym owner on a
-  private topic is REVIEW while the same owner on a per-user
-  topic is LEAK. Any other non-empty owner is taken as a named
-  account declaration: the checker cannot verify that account
-  exists or that the endpoint enforces it, which is what the
-  probe is for. An empty topic list, a visibility outside
-  `public`, `private`, `per-user`, a `subscribers` or
+  `chatTitle`, `notificationText`, `documentName` and
+  `file_name` flag while `entitledPlan` does not, and metadata
+  shapes (`contentType`, `content-length`, `messageId`,
+  `messageCount`, `bodySize`, `titleCase`) do not flag because
+  the content token is followed by a metadata token. A bare
+  `name` token is deliberately not a content field, so
+  `chatName` alone does not flag. An unknown subscriber kind or
+  placeholder on a private or publicly owned topic is REVIEW,
+  never CLEAR; an empty or placeholder owner (`nobody`, `null`,
+  `tbd`, `n/a`, `unknown`, `unassigned`) on a private topic is
+  REVIEW, and a public-synonym owner on a private topic is
+  REVIEW while the same owner on a per-user topic is LEAK. Any
+  other non-empty owner (including `system` and `service`) is
+  taken as a named account declaration: the checker cannot
+  verify that account exists or that the endpoint enforces it,
+  which is what the probe is for. An empty topic list, a
+  visibility outside `public`, `private`, `per-user`, a missing,
+  blank or non-string `path` on any topic, a `subscribers` or
   `payloadFields` field of the wrong type, or a
   `defaultTopicAccess` outside `allow`/`deny` (after trim and
   case normalization, so `"allow "` still counts as allow) is a

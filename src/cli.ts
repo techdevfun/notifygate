@@ -34,6 +34,7 @@ check reads a spec declaring each topic's owner, visibility,
 subscribers, path, payload fields, auth and owner-receives proof.
 probe subscribes three clients (owner, other account, signed-out)
 to one topic on an SSE endpoint you own or are authorized to test.
+--topic always wins over any topic parameter already in --url.
 Tokens are read from environment variables, sent as an
 Authorization header, and never printed.`;
 

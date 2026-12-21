@@ -21,14 +21,14 @@ export const RULES: RuleInfo[] = [
     id: "content-field-in-path",
     severity: "LEAK or REVIEW",
     title: "Content field inside the routing path",
-    why: "A title, headline, subject, filename, preview, summary, snippet, message, body, description, caption, excerpt, text or content field in the topic path is a summary of the content, not harmless metadata. Every subscriber learns it, including subscribers who should never see the record.",
+    why: "A title, headline, subject, filename, document name, attachment name, preview, summary, snippet, message, body, description, caption, excerpt, heading, abstract, text or content field in the topic path is a summary of the content, not harmless metadata. Every subscriber learns it, including subscribers who should never see the record.",
     fix: "Route on opaque ids only. Keep titles and previews in the payload, behind the same authorization as the record itself.",
   },
   {
     id: "content-field-in-payload-no-auth",
     severity: "LEAK or REVIEW",
     title: "Content field in payload without auth",
-    why: "If subscribing needs no authentication and the payload carries a title, headline, subject, filename, preview, summary, snippet, message, body, description, caption, excerpt, text or content field, the notification feed becomes a public copy of private content summaries.",
+    why: "If subscribing needs no authentication and the payload carries a title, headline, subject, filename, document name, attachment name, preview, summary, snippet, message, body, description, caption, excerpt, heading, abstract, text or content field, the notification feed becomes a public copy of private content summaries.",
     fix: "Require authentication to subscribe, authorize per topic, or strip content fields from the payload.",
   },
   {
@@ -84,8 +84,8 @@ export const RULES: RuleInfo[] = [
     id: "missing-owner",
     severity: "REVIEW",
     title: "Private topic has no owner",
-    why: "A private or per-user topic with an empty or missing owner declares no account to authorize subscribers against, so nobody can tell from the spec who these events belong to.",
-    fix: "Name the account that owns the topic data in the owner field.",
+    why: "A private or per-user topic with an empty, missing or placeholder owner (nobody, null, tbd, n/a, unknown, unassigned) declares no account to authorize subscribers against, so nobody can tell from the spec who these events belong to.",
+    fix: "Name the account that owns the topic data in the owner field; nobody, null, tbd, n/a, unknown and unassigned count as missing.",
   },
   {
     id: "unknown-subscriber-kind",
@@ -105,7 +105,7 @@ export const RULES: RuleInfo[] = [
     id: "public-owner-private-topic",
     severity: "REVIEW",
     title: "Private topic owned by the public",
-    why: "A topic declared private whose owner is a public synonym (world, anonymous, guest, everyone and friends) contradicts itself: the spec names no account to authorize subscribers against, so notifygate cannot tell a reviewed public feed from a mislabeled private one.",
+    why: "A topic declared private whose owner is a public synonym (world, anonymous, guest, anybody, global, open, everyone and friends) contradicts itself: the spec names no account to authorize subscribers against, so notifygate cannot tell a reviewed public feed from a mislabeled private one.",
     fix: "Either declare the topic public on purpose, or set the owner to the account that owns the data.",
   },
 ];
@@ -124,9 +124,36 @@ const CONTENT_FIELDS = [
   "description",
   "caption",
   "excerpt",
+  "heading",
+  "abstract",
   "text",
   "content",
 ];
+// A content token immediately followed by one of these is metadata
+// about the content, not the content itself: contentType,
+// content-length, messageId, messageCount, bodySize and titleCase
+// describe shape or identity and do not flag. The exemption is per
+// occurrence, so messageText and notificationText still flag, and
+// a second content token in the same field still flags.
+const METADATA_TOKENS = new Set([
+  "id",
+  "ids",
+  "type",
+  "count",
+  "length",
+  "size",
+  "case",
+  "format",
+  "kind",
+  "byte",
+  "char",
+  "character",
+  "word",
+]);
+// "<prefix> name" pairs that name a document, so documentName and
+// attachmentName flag like fileName. A bare name token stays clear,
+// so chatName does not flag.
+const NAME_CONTENT_PREFIXES = new Set(["file", "document", "attachment"]);
 const STABLE_ID_FIELDS = [
   "stableid",
   "pseudonymousid",
@@ -138,11 +165,13 @@ const STABLE_ID_FIELDS = [
   "fingerprint",
 ];
 // Owner values that mean "the public", compared after normalization
-// (trim, lowercase, underscores/spaces become hyphens, surrounding
-// punctuation stripped, so " Public. " and "signed_out" land here).
-// "system" is deliberately absent: it can be a real service account.
-// Any other non-empty owner is taken as a named account declaration;
-// an empty owner on a private topic is REVIEW (missing-owner).
+// (trim, lowercase, punctuation/space/underscore runs become
+// hyphens, so " Public. ", "signed_out" and "public access" land
+// here). "system" and "service" are deliberately absent: they can
+// be real service accounts. Any other non-empty owner outside the
+// missing-owner set below is taken as a named account declaration;
+// an empty or placeholder owner on a private topic is REVIEW
+// (missing-owner).
 const PUBLIC_OWNERS = new Set([
   "public",
   "anyone",
@@ -167,6 +196,41 @@ const PUBLIC_OWNERS = new Set([
   "all-users",
   "any-user",
   "every-user",
+  "anybody",
+  "any-body",
+  "any-one",
+  "global",
+  "open",
+  "open-access",
+  "openaccess",
+  "public-access",
+  "publicaccess",
+  "the-public",
+  "general-public",
+  "logged-out",
+  "loggedout",
+  "world-readable",
+  "worldreadable",
+  "unrestricted",
+  "broadcast",
+]);
+// Owner values that declare nobody in particular. On a private or
+// per-user topic these are missing-owner REVIEW, not a named
+// account and not a public owner: the spec still names no account
+// to authorize subscribers against. "none" stays a public owner
+// above; "system" and "service" stay named accounts and CLEAR.
+const MISSING_OWNERS = new Set([
+  "nobody",
+  "no-body",
+  "no-one",
+  "noone",
+  "null",
+  "tbd",
+  "n-a",
+  "na",
+  "unknown",
+  "unassigned",
+  "not-assigned",
 ]);
 // Subscriber vocabulary. Kinds are normalized (lowercase, underscores
 // and spaces become hyphens) before lookup, so "other_user" and
@@ -211,21 +275,46 @@ const PERSON_TOKENS = new Set([
   "customer",
   "tenant",
   "uid",
+  "person",
+  "employee",
+  "patient",
+  "recipient",
 ]);
-// Placeholders that are known not to identify a person, so a public
+// Placeholder bases known not to identify a person, so a public
 // owner on them stays CLEAR (a stock {symbol} is the classic case).
-// Content placeholders are known too; they get their own finding.
-const NEUTRAL_PLACEHOLDERS = new Set([
+// Matching is general, not a list of spellings: the normalized name
+// has any trailing "id" stripped before the base is looked up, so
+// room, roomId, :room and {roomId} all classify the same, and so do
+// channel, topic, conversation, feed, team, org, project and
+// region with or without the suffix. Person bases never match:
+// userId strips to "user", memberId to "member", and neither is in
+// this set, so per-user shapes stay per-user. Content placeholders
+// are known too; they get their own finding.
+const NEUTRAL_BASES = new Set([
   "symbol",
   "ticker",
-  "conversationid",
-  "chatid",
-  "topicid",
-  "channelid",
-  "roomid",
-  "alertid",
-  "eventid",
+  "tickersymbol",
+  "conversation",
+  "chat",
+  "topic",
+  "channel",
+  "room",
+  "feed",
+  "team",
+  "org",
+  "project",
+  "region",
+  "alert",
+  "event",
 ]);
+
+function isNeutralPlaceholder(name: string): boolean {
+  let base = normalize(name);
+  if (base.length > 2 && base.endsWith("id")) base = base.slice(0, -2);
+  if (NEUTRAL_BASES.has(base)) return true;
+  // Plural spellings of a neutral base (rooms, channels, teams).
+  return base.endsWith("s") && NEUTRAL_BASES.has(base.slice(0, -1));
+}
 
 function normalize(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -233,18 +322,22 @@ function normalize(value: string): string {
 
 /**
  * Normalize an owner or subscriber-kind label before vocabulary
- * lookup: trim, lowercase, underscores and spaces become hyphens,
- * and surrounding punctuation is stripped, so " Public. ",
- * "signed_out" and "all." classify the same as their bare forms.
- * The "*" wildcard survives.
+ * lookup: trim, lowercase, and every run of punctuation, spaces or
+ * underscores becomes one hyphen, so " Public. ", "signed_out",
+ * "public access", "logged out" and "n/a" (as "n-a") classify the
+ * same as their hyphenated forms. The "*" wildcard survives.
  */
 function normalizeLabel(value: string): string {
   return value
     .trim()
     .toLowerCase()
-    .replace(/[\s_]+/g, "-")
-    .replace(/^[^a-z0-9*]+/, "")
-    .replace(/[^a-z0-9*]+$/, "");
+    .replace(/[^a-z0-9*]+/g, "-")
+    .replace(/^-+/, "")
+    .replace(/-+$/, "");
+}
+
+function isMissingOwner(owner: string): boolean {
+  return owner.trim() === "" || MISSING_OWNERS.has(normalizeLabel(owner));
 }
 
 function isPublicOwner(owner: string): boolean {
@@ -270,13 +363,32 @@ function singular(token: string): string {
 }
 
 function contentFieldsIn(text: string): string[] {
-  const tokens = tokensOf(text).map(singular);
-  const found = CONTENT_FIELDS.filter((field) => tokens.includes(field));
-  // "file_name" and "fileName" tokenize to file + name; the joined
-  // pair is the filename content field.
-  for (let i = 0; i + 1 < tokens.length; i++) {
-    if (tokens[i] === "file" && tokens[i + 1] === "name") {
-      if (!found.includes("filename")) found.push("filename");
+  const found: string[] = [];
+  const add = (field: string): void => {
+    if (!found.includes(field)) found.push(field);
+  };
+  // Judge each identifier chunk on its own (a path segment, a query
+  // key or value, a placeholder name, or one payload field), so a
+  // metadata token only exempts the content token it directly
+  // follows inside the same identifier: messageId is metadata,
+  // messageText is content, and contentTypeTitle still flags title.
+  for (const chunk of text.split(/[/?&=#{}[\]<>:\s]+/)) {
+    if (chunk === "") continue;
+    const tokens = tokensOf(chunk).map(singular);
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i] ?? "";
+      const next = tokens[i + 1] ?? "";
+      const afterNext = tokens[i + 2] ?? "";
+      if (
+        NAME_CONTENT_PREFIXES.has(token) &&
+        next === "name" &&
+        !METADATA_TOKENS.has(afterNext)
+      ) {
+        add(`${token}name`);
+      }
+      if (CONTENT_FIELDS.includes(token) && !METADATA_TOKENS.has(next)) {
+        add(token);
+      }
     }
   }
   return found;
@@ -338,6 +450,15 @@ const PERSON_SEGMENTS = new Set([
   "tenants",
   "owner",
   "owners",
+  "person",
+  "persons",
+  "people",
+  "employee",
+  "employees",
+  "patient",
+  "patients",
+  "recipient",
+  "recipients",
 ]);
 
 function isPerUser(topic: Topic): boolean {
@@ -345,14 +466,15 @@ function isPerUser(topic: Topic): boolean {
   // A per-user shape in the path makes the topic per-user even when
   // the spec calls it public; the path shape wins over the label.
   // Shapes: an Express-style :param that is not a known neutral
-  // (:symbol, :ticker, :roomId, :channelId stay public, :id and
-  // :userId do not), a person placeholder in any template syntax
-  // ({uid}, [userId], <int:user_id>), a person query key carrying
-  // any value (notes?userId={id} and the literal notes?uid=12345
-  // alike), and a literal id segment after a person segment
-  // (users/12345).
+  // (:symbol, :ticker, :room, :roomId, :channel, :teamId stay
+  // public, :id and :userId do not), a person placeholder in any
+  // template syntax ({uid}, [userId], <int:user_id>, {personId}),
+  // a person query key carrying any value (notes?userId={id} and
+  // the literals notes?uid=12345 and notes?personId=123 alike, so
+  // the literal and placeholder spellings classify the same), and
+  // a literal id segment after a person segment (users/12345).
   const { templated, colon } = placeholdersIn(topic.path);
-  if (colon.some((name) => !NEUTRAL_PLACEHOLDERS.has(normalize(name)))) {
+  if (colon.some((name) => !isNeutralPlaceholder(name))) {
     return true;
   }
   if (templated.some(isPersonName)) return true;
@@ -387,7 +509,7 @@ function isPerUser(topic: Topic): boolean {
 function unknownPlaceholders(topic: Topic): string[] {
   return placeholdersIn(topic.path).templated.filter((name) => {
     if (isPersonName(name)) return false;
-    if (NEUTRAL_PLACEHOLDERS.has(normalize(name))) return false;
+    if (isNeutralPlaceholder(name)) return false;
     if (contentFieldsIn(name).length > 0) return false;
     return true;
   });
@@ -428,11 +550,11 @@ function topicFindings(topic: Topic): Finding[] {
     );
   }
 
-  if (privateLike && topic.owner.trim() === "") {
+  if (privateLike && isMissingOwner(topic.owner)) {
     add(
       "missing-owner",
       "REVIEW",
-      `topic "${topic.name}" is ${topic.visibility} but its owner is empty or missing; the spec names no account to authorize subscribers against`,
+      `topic "${topic.name}" is ${topic.visibility} but its owner is "${topic.owner.trim() || "(empty)"}"; an empty or placeholder owner (nobody, null, tbd, n/a, unknown, unassigned) names no account to authorize subscribers against`,
       "name the account that owns the topic data in the owner field",
     );
   }

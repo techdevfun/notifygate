@@ -37,11 +37,18 @@ export function redact(text: string, secrets: string[]): string {
   return out;
 }
 
+/**
+ * The --topic flag always wins. URLSearchParams.set replaces every
+ * existing topic parameter (including duplicates) with the single
+ * requested topic, so a URL that already carries ?topic=public can
+ * never make the probe silently subscribe to the public topic while
+ * reporting a verdict for --topic private. Other query parameters
+ * are preserved. The topic reported in the result is therefore the
+ * topic actually probed.
+ */
 function topicUrl(base: string, topic: string): string {
   const url = new URL(base);
-  if (!url.searchParams.has("topic")) {
-    url.searchParams.set("topic", topic);
-  }
+  url.searchParams.set("topic", topic);
   return url.toString();
 }
 

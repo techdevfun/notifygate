@@ -146,6 +146,15 @@ function parseTopic(value: unknown, index: number): Topic {
     }
     visibility = rawVisibility;
   }
+  // The path is the routing declaration the whole check reads. A
+  // present path of the wrong type, or a missing or blank path on
+  // any topic (public included), is a spec error: dropping it would
+  // clear a topic whose per-user shape nobody declared.
+  if (typeof value.path !== "string" || value.path.trim() === "") {
+    throw new Error(
+      `topics[${index}].path must be a non-empty string (got ${JSON.stringify(value.path)})`,
+    );
+  }
   const proof = isRecord(value.proof) ? value.proof : {};
   // A present subscribers field must be an array. A string such as
   // "everyone" is a spec error, not an empty subscriber list: the
@@ -163,7 +172,7 @@ function parseTopic(value: unknown, index: number): Topic {
   }
   return {
     name,
-    path: asString(value.path),
+    path: value.path,
     owner: asString(value.owner),
     visibility,
     subscribers,

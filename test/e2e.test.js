@@ -247,3 +247,30 @@ test("defaultTopicAccess with trailing space still reviews as allow", () => {
   assert.match(res.stdout, /verdict: REVIEW/);
   assert.match(res.stdout, /default-allow-new-topics/);
 });
+
+test("mistyped or missing path exits 2 with a spec error", () => {
+  const dir = mkdtempSync(join(tmpdir(), "notifygate-"));
+  const base = {
+    name: "chat-updates",
+    path: "users/{userId}/notes",
+    owner: "account",
+    visibility: "per-user",
+    subscribers: ["owner"],
+    payloadFields: ["id"],
+    authRequired: true,
+    proof: { ownerReceives: true },
+  };
+  const noPath = { ...base };
+  delete noPath.path;
+  for (const topic of [
+    { ...base, path: 123 },
+    noPath,
+    { ...noPath, visibility: "public", owner: "public" },
+  ]) {
+    const path = join(dir, "spec.json");
+    writeFileSync(path, JSON.stringify({ topics: [topic] }));
+    const res = run(["check", path]);
+    assert.equal(res.status, 2, JSON.stringify(topic));
+    assert.match(res.stderr, /path must be a non-empty string/);
+  }
+});

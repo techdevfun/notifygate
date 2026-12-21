@@ -890,3 +890,252 @@ test("subscriber kinds normalize trim, case and trailing punctuation", () => {
   assert.equal(cross.verdict, "LEAK");
   assert.ok(rulesOf(cross).includes("cross-account-subscribe-no-grant"));
 });
+
+// Gap-fill round 3 regression tests.
+
+for (const owner of [
+  "anybody",
+  "global",
+  "open",
+  "public-access",
+  "the-public",
+  "general-public",
+  "logged-out",
+  "world-readable",
+  "unrestricted",
+  "broadcast",
+  "any-one",
+  "open-access",
+  "publicaccess",
+  "public access",
+  "logged out",
+  "Anybody.",
+]) {
+  test(`public owner synonym "${owner}" is LEAK per-user, REVIEW private`, () => {
+    const perUser = checkSpec(spec([cleanTopic({ owner })]));
+    assert.equal(perUser.verdict, "LEAK", owner);
+    assert.ok(rulesOf(perUser).includes("public-owner-per-user"), owner);
+    const priv = checkSpec(
+      spec([
+        cleanTopic({ owner, visibility: "private", path: "alerts/general" }),
+      ]),
+    );
+    assert.equal(priv.verdict, "REVIEW", owner);
+    assert.ok(rulesOf(priv).includes("public-owner-private-topic"), owner);
+  });
+}
+
+test("system and service owners stay named accounts, CLEAR", () => {
+  for (const owner of ["system", "service", "svc-notify"]) {
+    const result = checkSpec(spec([cleanTopic({ owner })]));
+    assert.equal(result.verdict, "CLEAR", owner);
+  }
+});
+
+for (const owner of [
+  "nobody",
+  "null",
+  "tbd",
+  "n/a",
+  "unknown",
+  "unassigned",
+  "N/A",
+  "no-one",
+]) {
+  test(`placeholder owner "${owner}" is missing-owner REVIEW`, () => {
+    const priv = checkSpec(
+      spec([
+        cleanTopic({ owner, visibility: "private", path: "alerts/general" }),
+      ]),
+    );
+    assert.equal(priv.verdict, "REVIEW", owner);
+    assert.ok(rulesOf(priv).includes("missing-owner"), owner);
+    const perUser = checkSpec(spec([cleanTopic({ owner })]));
+    assert.equal(perUser.verdict, "REVIEW", owner);
+    assert.ok(rulesOf(perUser).includes("missing-owner"), owner);
+    assert.ok(!rulesOf(perUser).includes("public-owner-per-user"), owner);
+  });
+}
+
+for (const path of [
+  "rooms/:room",
+  "channels/:channel",
+  "topics/:topic",
+  "chats/:conversation",
+  "markets/:symbolId",
+  "markets/:tickerSymbol",
+  "feeds/:feed",
+  "feeds/:feedId",
+  "teams/:team",
+  "teams/:teamId",
+  "orgs/:org",
+  "orgs/:orgId",
+  "projects/:project",
+  "projects/:projectId",
+  "status/:region",
+  "status/:regionId",
+  "rooms/{room}",
+  "channels/{channelId}",
+  "status/{region}",
+  "teams/[teamId]/alerts",
+]) {
+  test(`neutral placeholder ${path} with public owner is CLEAR`, () => {
+    const result = checkSpec(
+      spec([
+        cleanTopic({
+          path,
+          visibility: "public",
+          owner: "public",
+          subscribers: ["signed-out"],
+          payloadFields: ["id"],
+          authRequired: false,
+        }),
+      ]),
+    );
+    assert.equal(result.verdict, "CLEAR", path);
+  });
+}
+
+test("neutral base stripping does not swallow person placeholders", () => {
+  for (const path of [
+    "users/:id/notes",
+    "users/:userId/notes",
+    "users/{userId}/notes",
+    "members/{memberId}/notes",
+    "teams/{teamId}/users/{userId}",
+  ]) {
+    const result = checkSpec(
+      spec([
+        cleanTopic({
+          path,
+          visibility: "public",
+          owner: "public",
+          subscribers: ["owner"],
+          payloadFields: ["id"],
+        }),
+      ]),
+    );
+    assert.equal(result.verdict, "LEAK", path);
+    assert.ok(rulesOf(result).includes("public-owner-per-user"), path);
+  }
+  const teamPrivate = checkSpec(
+    spec([
+      cleanTopic({ path: "teams/{teamId}/alerts", visibility: "private" }),
+    ]),
+  );
+  assert.equal(teamPrivate.verdict, "CLEAR");
+});
+
+for (const field of [
+  "contentType",
+  "content-length",
+  "contentLength",
+  "messageId",
+  "messageIds",
+  "messageCount",
+  "bodySize",
+  "titleCase",
+  "subjectId",
+  "descriptionLength",
+]) {
+  test(`metadata field ${field} in no-auth payload does not flag`, () => {
+    const result = checkSpec(
+      spec([cleanTopic({ payloadFields: [field], authRequired: false })]),
+    );
+    assert.equal(result.verdict, "CLEAR", field);
+  });
+}
+
+for (const field of [
+  "heading",
+  "documentName",
+  "attachmentName",
+  "notificationText",
+  "chatDescription",
+  "messageText",
+  "contentTypeTitle",
+]) {
+  test(`content field ${field} in no-auth payload is LEAK`, () => {
+    const result = checkSpec(
+      spec([cleanTopic({ payloadFields: [field], authRequired: false })]),
+    );
+    assert.equal(result.verdict, "LEAK", field);
+    assert.ok(
+      rulesOf(result).includes("content-field-in-payload-no-auth"),
+      field,
+    );
+  });
+}
+
+test("metadata exemption keeps entitledPlan and chatName CLEAR", () => {
+  for (const field of ["entitledPlan", "chatName", "documentNameLength"]) {
+    const result = checkSpec(
+      spec([cleanTopic({ payloadFields: [field], authRequired: false })]),
+    );
+    assert.equal(result.verdict, "CLEAR", field);
+  }
+});
+
+test("mistyped or missing path is a spec error on every visibility", () => {
+  for (const overrides of [
+    { path: 123 },
+    { path: null },
+    { path: ["users/{userId}"] },
+    { path: undefined },
+    { path: "" },
+    { path: "   " },
+    { path: 123, visibility: "public", owner: "public" },
+    { path: undefined, visibility: "public", owner: "public" },
+    { path: undefined, visibility: "private" },
+  ]) {
+    assert.throws(
+      () => spec([cleanTopic(overrides)]),
+      /path must be a non-empty string/,
+      JSON.stringify(overrides),
+    );
+  }
+});
+
+for (const path of [
+  "notes?person=123",
+  "notes?personId=123",
+  "notes?employee=123",
+  "notes?employeeId=123",
+  "notes?patient=123",
+  "notes?patientId=123",
+  "notes?recipient=123",
+  "notes?recipientId=123",
+  "notes/{personId}",
+  "notes/{employeeId}",
+  "notes/{patientId}",
+  "notes/{recipientId}",
+  "employees/12345/notes",
+]) {
+  test(`person shape ${path} with public owner is LEAK`, () => {
+    const result = checkSpec(
+      spec([
+        cleanTopic({
+          path,
+          visibility: "public",
+          owner: "public",
+          subscribers: ["owner"],
+          payloadFields: ["id"],
+        }),
+      ]),
+    );
+    assert.equal(result.verdict, "LEAK", path);
+    assert.ok(rulesOf(result).includes("public-owner-per-user"), path);
+    const named = checkSpec(
+      spec([
+        cleanTopic({
+          path,
+          visibility: "public",
+          owner: "account",
+          subscribers: ["owner"],
+          payloadFields: ["id"],
+        }),
+      ]),
+    );
+    assert.equal(named.verdict, "CLEAR", path);
+  });
+}
